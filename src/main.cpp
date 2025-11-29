@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <Servo.h>
+#include <WiFiNINA.h>
+#include <ArduinoHttpClient.h>
 
 // Two-Wheel Mobility Test for Continuous Servos (Left Pin 7, Right Pin 8)
 // This test focuses on Forward, Backward, and Right Pivot movements.
@@ -52,6 +54,22 @@ const int PRE_PUMP_DELAY_MS = 3000; // Delay before starting pump (3 seconds)
 
 // --- Timing Constants ---
 const int PAUSE_TIME_MS = 1000; // Pause time between movements (1 second)
+
+// --- WiFi Configuration ---
+// TODO: Update these with your WiFi credentials
+const char* WIFI_SSID = "Klaus";
+const char* WIFI_PASSWORD = "00000000";
+
+// --- API Configuration ---
+// Note: API_SERVER should be domain only (no https:// prefix)
+const char* API_SERVER = "ce885c85e1b4.ngrok-free.app";  // Domain only, no https://
+const int API_PORT = 443;  // 443 for HTTPS, 80 for HTTP
+const char* API_ENDPOINT = "/api/watered/";  // Will append plantId
+
+// --- Mock Plant Data ---
+// Demo plant ID and distance for testing
+const char* MOCK_PLANT_ID = "cmik6abpg0007z3ztnaazil7p";
+const float MOCK_PLANT_DISTANCE_CM = 120.0;  // Total distance: 100cm + 20cm = 120cm
 
 // --- Core Movement Functions ---
 
@@ -106,6 +124,16 @@ void pivotRight() {
 }
 
 /**
+ * Pivots the robot on the Left Wheel (at FULL speed).
+ * Right Wheel moves forward, Left Wheel stops (STOP).
+ */
+void pivotLeft() {
+  servoL.write(STOP);
+  servoR.write(R_FULL_FORWARD); 
+  Serial.println("ACTION: Pivoting Left (Right Wheel Active).");
+}
+
+/**
  * Stops both servo motors.
  */
 void stopMotors() {
@@ -132,32 +160,184 @@ void stopPump() {
   Serial.println("ACTION: Water pump stopped.");
 }
 
+/**
+ * Connects to WiFi network (non-blocking, quick timeout).
+ * @return true if connected successfully, false otherwise
+ */
+bool connectWiFi() {
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(WIFI_SSID);
+  
+  int status = WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  int attempts = 0;
+  const int MAX_ATTEMPTS = 5; // Only try for 5 seconds max - don't block robot
+  
+  while (status != WL_CONNECTED && attempts < MAX_ATTEMPTS) {
+    delay(1000);
+    status = WiFi.status();
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if (status == WL_CONNECTED) {
+    Serial.println("\n✓ WiFi connected!");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+    return true;
+  } else {
+    Serial.println("\n⚠ WiFi timeout - continuing without WiFi");
+    return false;
+  }
+}
+
+/**
+ * Sends API request to notify that a plant has been watered.
+ * Matches the API specification: POST /api/watered/:plantId
+ * @param plantId The ID of the plant that was watered
+ * @param moistureLevel Moisture level after watering (0-100), optional
+ * @param temperature Temperature reading (°C), optional
+ * @param humidity Humidity reading (%), optional
+ * @return true if request was successful, false otherwise
+ */
+bool notifyPlantWatered(const char* plantId, int moistureLevel = 85, float temperature = -1, int humidity = -1) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("ERROR: WiFi not connected. Cannot send API request.");
+    return false;
+  }
+  
+  // Use SSL client for HTTPS (port 443)
+  // Note: For ngrok or self-signed certificates, you may need to add certificate
+  // Use Arduino IDE: Tools > WiFi101/WiFiNINA Firmware Updater to manage certificates
+  WiFiSSLClient sslClient;
+  
+  // For ngrok, you might need to allow insecure connections temporarily
+  // Uncomment the line below if you get SSL certificate errors:
+  // sslClient.setInsecure(); // WARNING: Only for testing, not production!
+  
+  HttpClient client = HttpClient(sslClient, API_SERVER, API_PORT);
+  
+  // Build the endpoint URL with plantId (API spec: /api/watered/:plantId)
+  String endpoint = String(API_ENDPOINT) + String(plantId);
+  
+  // Create JSON payload matching API specification
+  String contentType = "application/json";
+  String postData = "{";
+  
+  // moistureLevel is optional but recommended
+  if (moistureLevel >= 0 && moistureLevel <= 100) {
+    postData += "\"moistureLevel\":" + String(moistureLevel);
+  }
+  
+  // Add optional sensor data
+  if (temperature >= 0) {
+    if (postData.length() > 1) postData += ",";
+    postData += "\"temperature\":" + String(temperature, 1);
+  }
+  
+  if (humidity >= 0 && humidity <= 100) {
+    if (postData.length() > 1) postData += ",";
+    postData += "\"humidity\":" + String(humidity);
+  }
+  
+  // Add notes about the watering event
+  if (postData.length() > 1) postData += ",";
+  postData += "\"notes\":\"Robot automatic watering completed\"";
+  
+  postData += "}";
+  
+  Serial.println("\n--- Sending API Request ---");
+  Serial.print("URL: https://");
+  Serial.print(API_SERVER);
+  Serial.print(":");
+  Serial.print(API_PORT);
+  Serial.println(endpoint);
+  Serial.print("Payload: ");
+  Serial.println(postData);
+  
+  // Send POST request
+  client.post(endpoint, contentType, postData);
+  
+  // Read the response
+  int statusCode = client.responseStatusCode();
+  String response = client.responseBody();
+  
+  Serial.print("Status Code: ");
+  Serial.println(statusCode);
+  Serial.print("Response: ");
+  Serial.println(response);
+  
+  client.stop();
+  
+  // Check for success (API returns 200 with success: true)
+  if (statusCode == 200) {
+    // Parse response to check for success field
+    if (response.indexOf("\"success\":true") >= 0) {
+      Serial.println("✓ API request successful!");
+      return true;
+    } else {
+      Serial.println("✗ API returned 200 but success=false");
+      return false;
+    }
+  } else if (statusCode == 404) {
+    Serial.println("✗ Plant not found (404)");
+    return false;
+  } else if (statusCode == 400) {
+    Serial.println("✗ Invalid request (400) - check moisture level range");
+    return false;
+  } else {
+    Serial.print("✗ API request failed with status: ");
+    Serial.println(statusCode);
+    return false;
+  }
+}
+
 void setup() {
   Serial.begin(9600);
-  Serial.println("--- Dewbot Hardware Control Started ---");
+  // Don't wait for serial - start immediately (non-blocking)
+  delay(100); // Brief delay for serial to initialize
+  
+  Serial.println("\n=== Dewbot Hardware Control Started ===");
   Serial.println("Motors: L=Pin7, R=Pin8 | Pump: Fwd=Pin9, Bwd=Pin11");
 
-  // 1. Attach Servos to Pins
+  // 1. Attach Servos to Pins FIRST (most important)
+  Serial.println("Initializing servos...");
   servoL.attach(PIN_L);
   servoR.attach(PIN_R);
   
   // 2. Initialize Motors to STOP
   stopMotors(); 
-  Serial.println("Servos attached and initialized to STOP.");
+  Serial.println("✓ Servos attached and initialized to STOP.");
+  delay(300);
   
   // 3. Initialize Water Pump Control Pins
+  Serial.println("Initializing water pump...");
   pinMode(PUMP_FORWARDS_PIN, OUTPUT);
   pinMode(PUMP_BACKWARDS_PIN, OUTPUT);
   stopPump(); // Ensure pump is off initially
-  Serial.println("Water pump control initialized and stopped.");
+  Serial.println("✓ Water pump control initialized and stopped.");
+  delay(300);
   
-  delay(PAUSE_TIME_MS);
+  // 4. Try to connect to WiFi (quick timeout, won't block robot)
+  Serial.println("\n--- WiFi Setup (Quick attempt) ---");
+  bool wifiConnected = connectWiFi();
+  
+  if (wifiConnected) {
+    Serial.println("✓ WiFi ready for API requests.");
+  } else {
+    Serial.println("⚠ WiFi unavailable - robot will operate locally");
+    Serial.println("  API requests will be skipped.");
+  }
+  
+  Serial.println("\n=== Ready to Start Navigation Sequence ===");
+  Serial.println("Starting in 2 seconds...\n");
+  delay(2000); // Final pause before starting
 }
 
 void loop() {
   // --- Navigation and Water Pump Sequence ---
   
   Serial.println("\n=== Starting Navigation Sequence ===");
+  Serial.println("Testing motor movement...");
 
   // 1. Move Forward 100cm
   unsigned long firstForwardTime = calculateTimeMs(FIRST_FORWARD_DISTANCE_CM, SPEED_SLOW_FORWARD_CM_S);
@@ -201,18 +381,77 @@ void loop() {
   Serial.println(" seconds before pumping...");
   delay(PRE_PUMP_DELAY_MS);
 
-  // 5. Pump water for 5 seconds
+  // 5. Pump water and send API notification
   Serial.print("-> Step 5: Pumping water for ");
   Serial.print(PUMP_DURATION_MS / 1000);
   Serial.println(" seconds...");
+  
   startPump();
+  
+  // Pump water for the specified duration
   delay(PUMP_DURATION_MS);
   stopPump();
+  
+  // Send API notification after watering completes
+  // Using mock sensor data - replace with actual sensor readings if available
+  Serial.println("-> Sending API notification...");
+  bool apiSuccess = notifyPlantWatered(
+    MOCK_PLANT_ID,
+    85,      // moistureLevel (0-100) - mock value, replace with sensor reading
+    24.5,    // temperature (°C) - mock value, replace with sensor reading
+    65       // humidity (%) - mock value, replace with sensor reading
+  );
+  
+  if (apiSuccess) {
+    Serial.println("✓ Watering event recorded successfully!");
+  } else {
+    Serial.println("✗ Failed to record watering event (check WiFi/API server).");
+    Serial.println("  Continuing operation...");
+  }
 
-  // 6. Final pause
+  // 6. Return to original position (Roomba-style)
+  Serial.println("\n=== Returning to Starting Position ===");
+  
+  // Step 6a: Move backward 20cm (reverse of step 3)
+  unsigned long returnBackwardTime1 = calculateTimeMs(SECOND_FORWARD_DISTANCE_CM, SPEED_BACKWARD_CM_S);
+  moveBackward();
+  Serial.print("-> Return Step 1: Driving Backward ");
+  Serial.print(SECOND_FORWARD_DISTANCE_CM);
+  Serial.print(" cm (estimated ");
+  Serial.print(returnBackwardTime1 / 1000.0);
+  Serial.println(" seconds).");
+  delay(returnBackwardTime1);
+  stopMotors();
   delay(PAUSE_TIME_MS);
+  
+  // Step 6b: Pivot Left 90 degrees (reverse of step 2)
+  unsigned long returnPivotTime = calculatePivotTimeMs(PIVOT_ANGLE_DEG, SPEED_PIVOT_DEG_S);
+  pivotLeft();
+  Serial.print("-> Return Step 2: Pivoting Left ");
+  Serial.print(PIVOT_ANGLE_DEG);
+  Serial.print(" degrees (estimated ");
+  Serial.print(returnPivotTime / 1000.0);
+  Serial.println(" seconds).");
+  delay(returnPivotTime);
+  stopMotors();
+  delay(PAUSE_TIME_MS);
+  
+  // Step 6c: Move backward 100cm (reverse of step 1)
+  unsigned long returnBackwardTime2 = calculateTimeMs(FIRST_FORWARD_DISTANCE_CM, SPEED_BACKWARD_CM_S);
+  moveBackward();
+  Serial.print("-> Return Step 3: Driving Backward ");
+  Serial.print(FIRST_FORWARD_DISTANCE_CM);
+  Serial.print(" cm (estimated ");
+  Serial.print(returnBackwardTime2 / 1000.0);
+  Serial.println(" seconds).");
+  delay(returnBackwardTime2);
+  stopMotors();
+  delay(PAUSE_TIME_MS);
+  
+  Serial.println("✓ Returned to starting position!");
 
-  Serial.println("=== Sequence Complete. Repeating in 5 seconds... ===\n");
+  // 7. Final pause before next cycle
+  Serial.println("\n=== Cycle Complete. Waiting 5 seconds before next cycle... ===\n");
   delay(5000); // Wait 5 seconds before repeating the entire sequence
 }
 

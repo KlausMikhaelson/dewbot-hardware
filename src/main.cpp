@@ -55,16 +55,18 @@ const int PRE_PUMP_DELAY_MS = 3000; // Delay before starting pump (3 seconds)
 // --- Timing Constants ---
 const int PAUSE_TIME_MS = 1000; // Pause time between movements (1 second)
 
-// --- WiFi Configuration ---
-// TODO: Update these with your WiFi credentials
 const char* WIFI_SSID = "Klaus";
 const char* WIFI_PASSWORD = "00000000";
 
 // --- API Configuration ---
-// Note: API_SERVER should be domain only (no https:// prefix)
 const char* API_SERVER = "ce885c85e1b4.ngrok-free.app";  // Domain only, no https://
 const int API_PORT = 443;  // 443 for HTTPS, 80 for HTTP
 const char* API_ENDPOINT = "/api/watered/";  // Will append plantId
+
+// --- Camera Capture Configuration ---
+const char* CAMERA_SERVER = "172.20.10.3";  // Camera server IP address
+const int CAMERA_PORT = 80;  // HTTP port
+const char* CAMERA_ENDPOINT = "/capture";  // Camera capture endpoint
 
 // --- Mock Plant Data ---
 // Demo plant ID and distance for testing
@@ -158,6 +160,48 @@ void stopPump() {
   digitalWrite(PUMP_FORWARDS_PIN, LOW);
   digitalWrite(PUMP_BACKWARDS_PIN, LOW);
   Serial.println("ACTION: Water pump stopped.");
+}
+
+/**
+ * Sends POST request to camera server to capture an image.
+ * @return true if request was successful, false otherwise
+ */
+bool captureImage() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("ERROR: WiFi not connected. Cannot capture image.");
+    return false;
+  }
+  
+  WiFiClient wifiClient;
+  HttpClient client = HttpClient(wifiClient, CAMERA_SERVER, CAMERA_PORT);
+  
+  Serial.print("Capturing image: http://");
+  Serial.print(CAMERA_SERVER);
+  Serial.print(":");
+  Serial.print(CAMERA_PORT);
+  Serial.println(CAMERA_ENDPOINT);
+  
+  // Send POST request to capture endpoint
+  // Empty body or minimal JSON if needed
+  String contentType = "application/json";
+  String postData = "{\"action\":\"capture\"}";
+  
+  client.post(CAMERA_ENDPOINT, contentType, postData);
+  
+  // Read the response
+  int statusCode = client.responseStatusCode();
+  String response = client.responseBody();
+  
+  Serial.print("Camera response status: ");
+  Serial.println(statusCode);
+  if (response.length() > 0) {
+    Serial.print("Camera response: ");
+    Serial.println(response);
+  }
+  
+  client.stop();
+  
+  return (statusCode >= 200 && statusCode < 300);
 }
 
 /**
@@ -381,12 +425,21 @@ void loop() {
   Serial.println(" seconds before pumping...");
   delay(PRE_PUMP_DELAY_MS);
 
-  // 5. Pump water and send API notification
+  // 5. Pump water and capture image
   Serial.print("-> Step 5: Pumping water for ");
   Serial.print(PUMP_DURATION_MS / 1000);
   Serial.println(" seconds...");
   
   startPump();
+  
+  // Capture image while pumping (non-blocking, but happens during pump time)
+  Serial.println("-> Triggering camera capture...");
+  bool captureSuccess = captureImage();
+  if (captureSuccess) {
+    Serial.println("✓ Image captured successfully!");
+  } else {
+    Serial.println("✗ Image capture failed (check camera server/WiFi).");
+  }
   
   // Pump water for the specified duration
   delay(PUMP_DURATION_MS);
